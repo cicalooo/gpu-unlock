@@ -55,6 +55,7 @@ struct unlock_transaction_work {
 	bool resume;	/* bound to nvidia, which has suspended it */
 	void __iomem *bar;
 	resource_size_t bar_len;
+	u64 bar1_before;
 	u16 original_cmd;
 	bool cmd_valid;
 	struct pci_saved_state *previous_pci_state;
@@ -727,6 +728,7 @@ static int unlock_transaction_claim(struct unlock_transaction_work *work)
 		work->enabled = true;
 	}
 	work->bar_len = pci_resource_len(work->pdev, 0);
+	work->bar1_before = pci_resource_len(work->pdev, 1);
 	if (work->bar_len < GU_SEC2_FALCON2_BASE + GU_FALCON2_WINDOW_SIZE)
 		return GU_RESULT(-EINVAL);
 	for (i = 0; i < ARRAY_SIZE(work->bars); i++)
@@ -1102,6 +1104,7 @@ static int unlock_transaction_suspended(struct unlock_transaction_work *work, bo
 	    !(command & PCI_COMMAND_MEMORY))
 		return GU_RESULT(-ENODEV);
 	work->bar_len = pci_resource_len(work->pdev, 0);
+	work->bar1_before = pci_resource_len(work->pdev, 1);
 	if (work->bar_len < GU_SEC2_FALCON2_BASE + GU_FALCON2_WINDOW_SIZE)
 		return GU_RESULT(-EINVAL);
 	work->bar = pci_iomap(work->pdev, 0, 0);
@@ -1679,9 +1682,19 @@ static int unlock_transaction_handover(struct unlock_transaction_work *work)
 		ret = run_host_writes(work, &family->handover, "handover");
 	if (ret)
 		return ret;
-	dev_info(&work->pdev->dev,
-		 "gpu_unlock: stage=handover wpr2=%#x:%#x cmd=%#x devsta=%#x gsp_cpuctl=%#x chip=%#x\n",
-		 lo, hi, command, pending, cpuctl, chip);
+	{
+		u64 bar1_after = pci_resource_len(work->pdev, 1);
+
+		if (work->bar1_before && bar1_after != work->bar1_before)
+			dev_warn(&work->pdev->dev,
+				 "gpu_unlock: BAR1 changed across handover: before=%llu MiB after=%llu MiB\n",
+				 (unsigned long long)(work->bar1_before >> 20),
+				 (unsigned long long)(bar1_after >> 20));
+		dev_info(&work->pdev->dev,
+			 "gpu_unlock: stage=handover wpr2=%#x:%#x cmd=%#x devsta=%#x gsp_cpuctl=%#x chip=%#x bar1_mib=%llu\n",
+			 lo, hi, command, pending, cpuctl, chip,
+			 (unsigned long long)(bar1_after >> 20));
+	}
 	if (work->card->chip == 0x170) {
 		gu_inforom_log_ga100(&work->pdev->dev, work->bar, work->bar_len, "handover");
 		gu_ecc_log(&work->pdev->dev, work->bar, work->bar_len, "handover");
@@ -1764,9 +1777,19 @@ static int unlock_transaction_flr(struct unlock_transaction_work *work)
 		return GU_RESULT(-EBUSY);
 	}
 	work->state = GU_QUIESCED;
-	dev_info(&work->pdev->dev,
-		 "gpu_unlock: stage=flr post_wpr2=%#x:%#x cmd=%#x devsta=%#x chip=%#x\n",
-		 lo, hi, command, pending, chip);
+	{
+		u64 bar1_after = pci_resource_len(work->pdev, 1);
+
+		if (work->bar1_before && bar1_after != work->bar1_before)
+			dev_warn(&work->pdev->dev,
+				 "gpu_unlock: BAR1 changed across FLR: before=%llu MiB after=%llu MiB\n",
+				 (unsigned long long)(work->bar1_before >> 20),
+				 (unsigned long long)(bar1_after >> 20));
+		dev_info(&work->pdev->dev,
+			 "gpu_unlock: stage=flr post_wpr2=%#x:%#x cmd=%#x devsta=%#x chip=%#x bar1_mib=%llu\n",
+			 lo, hi, command, pending, chip,
+			 (unsigned long long)(bar1_after >> 20));
+	}
 	return 0;
 }
 
@@ -1848,9 +1871,13 @@ int gpu_unlock_run(const struct gu_device *device, const struct gpu_unlock_share
 	}
 	if (!ret) {
 		ret = gu_recipe_prepare(work->card, work->ecc_enabled,
-					&work->prepared_writes, &work->privileged.count);
-		if (!ret)
+					device->p2p, &work->prepared_writes,
+					&work->privileged.count);
+		if (!ret) {
 			work->privileged.entries = work->prepared_writes;
+			dev_info(&pdev->dev, "gpu_unlock: stage=prepare p2p=%u writes=%zu\n",
+				 device->p2p, work->privileged.count);
+		}
 	}
 	if (!ret) {
 		size_t i;
@@ -1870,7 +1897,7 @@ int gpu_unlock_run(const struct gu_device *device, const struct gpu_unlock_share
 		ret = publish_signature(work);
 	if (!ret)
 		ret = run_privileged_writes(work, &work->privileged);
-	if (!ret && work->card->family->p2p)
+	if (!ret && device->p2p)
 		ret = GU_RESULT(gu_pcie_p2p_check(pdev, work->bar, work->bar_len));
 	if (!ret)
 		ret = restore_stock_signature(work);

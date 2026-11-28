@@ -748,7 +748,8 @@ const struct gu_card *gu_card_find(u16 device)
 }
 
 int gu_recipe_prepare(const struct gu_card *card, bool ecc_enabled,
-		      struct gu_reg_write **writes, size_t *count)
+		      bool p2p_enabled, struct gu_reg_write **writes,
+		      size_t *count)
 {
 	const struct gu_family *family = card->family;
 	const struct gu_ecc_recipe *ecc = family->ecc;
@@ -756,7 +757,7 @@ int gu_recipe_prepare(const struct gu_card *card, bool ecc_enabled,
 		family->selectors,
 		family->privileged,
 		{ .entries = p2p_privileged,
-		  .count = family->p2p ? ARRAY_SIZE(p2p_privileged) : 0 },
+		  .count = (family->p2p && p2p_enabled) ? ARRAY_SIZE(p2p_privileged) : 0 },
 		ecc_enabled && ecc ? ecc->prepare : (struct gu_write_table) { },
 	};
 	struct gu_reg_write *prepared;

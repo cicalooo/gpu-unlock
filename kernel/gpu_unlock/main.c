@@ -42,6 +42,14 @@ static bool vram_temps = true;
 module_param(vram_temps, bool, 0444);
 MODULE_PARM_DESC(vram_temps, "Report the VRAM temperatures of supported cards through hwmon, unlocked or not (default: on)");
 
+static int p2p = -1;
+module_param(p2p, int, 0444);
+MODULE_PARM_DESC(p2p, "PCIe P2P unlock: -1=auto (only with >=2 NVIDIA GPUs), 0=off, 1=on (default: -1)");
+
+static bool keep_firmware = true;
+module_param(keep_firmware, bool, 0444);
+MODULE_PARM_DESC(keep_firmware, "Retain firmware cache in RAM across S3 suspend/resume (default: on)");
+
 /* A target card. Those unlocked at boot stay listed, with a reference, to be
  * unlocked again after each resume. */
 struct card {
@@ -64,6 +72,19 @@ static struct gpu_unlock_shared shared, runtime_shared;
 static bool pm_registered, pm_prepared, pm_suspending;
 
 static void restart_relink(void);
+
+/* Count NVIDIA display-class PCI devices to auto-gate P2P on multi-GPU hosts. */
+static unsigned int count_nvidia_gpus(void)
+{
+	struct pci_dev *pdev = NULL;
+	unsigned int count = 0;
+
+	while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev))) {
+		if ((pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY)
+			count++;
+	}
+	return count;
+}
 
 /* The next supported NVIDIA card after from, like pci_get_device(). */
 static struct pci_dev *next_supported(struct pci_dev *from, const struct gu_card **recipe)
@@ -174,6 +195,9 @@ static void unlock_cards(void)
 		 * available even when runtime resume happens during system sleep. */
 		runtime_shared = shared;
 		memset(&shared, 0, sizeof(shared));
+	} else if (resume && keep_firmware) {
+		/* Retain firmware in RAM so S3 resume_noirq never needs storage I/O. */
+		pm_prepared = true;
 	} else {
 		gpu_unlock_release_shared(&shared);
 	}
@@ -205,19 +229,23 @@ static int gpu_unlock_pm_notify(struct notifier_block *nb, unsigned long event, 
 			cancel_delayed_work_sync(&card->relink);
 		if (event != PM_SUSPEND_PREPARE || !READ_ONCE(resume))
 			break;
-		ret = prepare_cards();
-		if (ret) {
-			gpu_unlock_release_shared(&shared);
-			WRITE_ONCE(pm_suspending, false);
-			restart_relink();
-			return notifier_from_errno(ret);
+		if (!pm_prepared) {
+			ret = prepare_cards();
+			if (ret) {
+				gpu_unlock_release_shared(&shared);
+				WRITE_ONCE(pm_suspending, false);
+				restart_relink();
+				return notifier_from_errno(ret);
+			}
+			pm_prepared = true;
 		}
-		pm_prepared = true;
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
-		pm_prepared = false;
-		gpu_unlock_release_shared(&shared);
+		if (!READ_ONCE(keep_firmware)) {
+			pm_prepared = false;
+			gpu_unlock_release_shared(&shared);
+		}
 		WRITE_ONCE(pm_suspending, false);
 		restart_relink();
 		break;
@@ -417,9 +445,10 @@ static int unlock_targets(void)
 	struct pci_dev *pdev = NULL;
 	struct card *card, *next;
 	const struct gu_card *recipe;
-	bool all, enumerated = true;
+	bool all, enumerated = true, enable_p2p;
 	int ret;
 
+	enable_p2p = (p2p > 0) || (p2p < 0 && count_nvidia_gpus() >= 2);
 	all = !strcmp(targets, "all");
 	while ((pdev = next_supported(pdev, &recipe))) {
 		if (!all && !listed(pci_name(pdev)))
@@ -433,6 +462,7 @@ static int unlock_targets(void)
 		}
 		card->device.pdev = pci_dev_get(pdev);
 		card->device.recipe = recipe;
+		card->device.p2p = enable_p2p && recipe->family->p2p;
 		INIT_DELAYED_WORK(&card->relink, relink_work);
 		list_add_tail(&card->node, &cards);
 	}
@@ -447,6 +477,10 @@ static int unlock_targets(void)
 	list_for_each_entry_safe(card, next, &cards, node)
 		if (!card->unlocked)
 			drop_card(card);
+	if (list_empty(&cards)) {
+		pm_prepared = false;
+		gpu_unlock_release_shared(&shared);
+	}
 	list_for_each_entry(card, &cards, node) {
 		if (card->device.recipe->family->vram == GU_VRAM_HBM) {
 			card->hbm = gu_hbm_start(card->device.pdev);
@@ -501,6 +535,8 @@ static void gpu_unlock_cleanup(void)
 		unregister_pm_notifier(&pm_nb);
 	list_for_each_entry_safe(card, next, &cards, node)
 		drop_card(card);
+	pm_prepared = false;
+	gpu_unlock_release_shared(&shared);
 	gpu_unlock_release_shared(&runtime_shared);
 	gu_fuses_remove();
 }

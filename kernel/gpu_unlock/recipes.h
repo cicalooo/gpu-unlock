@@ -139,5 +139,6 @@ const struct gu_card *gu_card_find(u16 device);
 
 /* Allocates the complete privileged sequence; caller owns *writes. */
 int gu_recipe_prepare(const struct gu_card *card, bool ecc_enabled,
-		      struct gu_reg_write **writes, size_t *count);
+		      bool p2p_enabled, struct gu_reg_write **writes,
+		      size_t *count);
 #endif

@@ -36,6 +36,8 @@
 
 #define CHANNELS       (1 + FBPAS * 4)
 #define POLL_INTERVAL  (5 * HZ)
+#define GU_GDDR_TEMP_MAX_MC  95000L
+#define GU_GDDR_TEMP_CRIT_MC 105000L
 
 /* The two FBPs, four controllers, under each GA100 HBM stack, as measured by
  * hbmmon. */
@@ -138,11 +140,47 @@ static int read_sensor(struct vram *v, const struct sensor *s, long *val)
 static int read_hottest(struct vram *v, long *val)
 {
 	long temp, hottest = LONG_MIN;
+	u32 last_fbpa = ~0u, last_off = ~0u, raw = 0;
+	bool fbpa_ok = false;
 	unsigned int i;
 
-	for (i = 1; i < v->count; i++)
-		if (!read_sensor(v, &v->sensors[i], &temp) && temp > hottest)
+	if (v->kind != GU_VRAM_GDDR) {
+		for (i = 1; i < v->count; i++)
+			if (!read_sensor(v, &v->sensors[i], &temp) && temp > hottest)
+				hottest = temp;
+		if (hottest == LONG_MIN)
+			return -ENODATA;
+		*val = hottest;
+		return 0;
+	}
+
+	/* Sensors are ordered by FBPA then subpartition word, so cache valid/word
+	 * reads across clamshell chip pairs to reduce BAR0 MMIO traffic. */
+	for (i = 1; i < v->count; i++) {
+		const struct sensor *s = &v->sensors[i];
+		u32 fbpa = rounddown(s->off, FBPA_STRIDE);
+		u32 code;
+
+		if (fbpa != last_fbpa) {
+			last_fbpa = fbpa;
+			last_off = ~0u;
+			fbpa_ok = ((rd(v, fbpa + FBPA_DQR_VALID) >> 24) & 0xf) == 0xf;
+		}
+		if (!fbpa_ok)
+			continue;
+		if (s->off != last_off) {
+			last_off = s->off;
+			raw = rd(v, s->off);
+		}
+		if ((raw & 0xffff0000u) == 0xbadf0000u)
+			continue;
+		code = (raw >> s->shift) & 0xff;
+		if (!code)
+			continue;
+		temp = ((long)code - 20) * 2000;
+		if (temp > hottest)
 			hottest = temp;
+	}
 	if (hottest == LONG_MIN)
 		return -ENODATA;
 	*val = hottest;
@@ -207,8 +245,17 @@ static int vram_read(struct device *dev, enum hwmon_sensor_types type, u32 attr,
 		     int channel, long *val)
 {
 	struct vram *v = dev_get_drvdata(dev);
-	int token = begin(v), ret;
+	int token, ret;
 
+	if (attr == hwmon_temp_max) {
+		*val = GU_GDDR_TEMP_MAX_MC;
+		return 0;
+	}
+	if (attr == hwmon_temp_crit) {
+		*val = GU_GDDR_TEMP_CRIT_MC;
+		return 0;
+	}
+	token = begin(v);
 	if (token < 0)
 		return token;
 	ret = channel ? read_sensor(v, &v->sensors[channel], val) : read_hottest(v, val);
@@ -257,6 +304,8 @@ static void try_register(struct vram *v)
 	v->done = true;
 	for (i = 0; i < v->count; i++)
 		v->config[i] = HWMON_T_INPUT | HWMON_T_LABEL;
+	if (v->kind == GU_VRAM_GDDR)
+		v->config[0] |= HWMON_T_MAX | HWMON_T_CRIT;
 	v->info.type = hwmon_temp;
 	v->info.config = v->config;
 	v->infos[0] = &v->info;
